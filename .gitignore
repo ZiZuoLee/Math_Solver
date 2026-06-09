@@ -1,0 +1,11 @@
+Qwen/
+.lock/
+._____temp/
+__pycache__/
+*.pyc
+
+test_smoke.json
+submit_smoke*.csv
+submit_*smoke*.csv
+submit_fast_smoke.csv
+train_solution2.json

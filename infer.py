@@ -1,52 +1,155 @@
+import argparse
+import csv
 import json
-import torch
-from tqdm import tqdm
-from modelscope import AutoTokenizer
-from transformers import AutoModelForCausalLM
-from peft import PeftModel
+import re
+from pathlib import Path
 
-def predict(messages, model, tokenizer):
-    device = "cuda"
-    text = tokenizer.apply_chat_template(
+import torch
+from modelscope import snapshot_download
+from peft import PeftModel
+from tqdm import tqdm
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+
+SOLUTION2_INSTRUCTION = (
+    "\u8fd9\u662f\u5c0f\u5b66\u6570\u5b661-6\u5e74\u7ea7\u7684\u6821\u5185\u9898\u76ee\u3002"
+    "\u8bf7\u7ed9\u51fa\u4e00\u53e5\u7b80\u8981\u89e3\u9898\u6b65\u9aa4\uff0c"
+    "\u5e76\u4e25\u683c\u5305\u542b"
+    "\u201c\u6700\u7ec8\u7b54\u6848\uff1a<\u6570\u5b57>\u201d\uff0c"
+    "\u4e0d\u8981\u5e26\u5355\u4f4d\u3002"
+)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--test-file", default="test.json")
+    parser.add_argument("--output-file", default="submit.csv")
+    parser.add_argument("--checkpoint-dir", default="./output/Qwen")
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--max-new-tokens", type=int, default=96)
+    return parser.parse_args()
+
+
+def find_latest_checkpoint(output_dir):
+    checkpoints = []
+    for path in Path(output_dir).glob("checkpoint-*"):
+        if path.is_dir():
+            try:
+                step = int(path.name.rsplit("-", 1)[1])
+            except ValueError:
+                continue
+            checkpoints.append((step, path))
+    if not checkpoints:
+        raise FileNotFoundError(f"No checkpoint-* directory found in {output_dir}")
+    return str(max(checkpoints)[1])
+
+
+def extract_final_answer(response):
+    final_patterns = [
+        r"\u6700\u7ec8\u7b54\u6848\s*[:\uff1a]\s*(-?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)",
+        r"\u7b54\u6848\s*[:\uff1a\u662f\u4e3a]?\s*(-?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)",
+        r"final answer\s*[:\uff1a]\s*(-?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)",
+    ]
+    for pattern in final_patterns:
+        match = re.search(pattern, response, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+
+    numbers = re.findall(r"-?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?", response)
+    return numbers[-1] if numbers else response.strip()
+
+
+def build_prompt(row, tokenizer):
+    messages = [
+        {"role": "system", "content": SOLUTION2_INSTRUCTION},
+        {"role": "user", "content": str(row["question"])},
+    ]
+    return tokenizer.apply_chat_template(
         messages,
         tokenize=False,
-        add_generation_prompt=True
+        add_generation_prompt=True,
     )
-    model_inputs = tokenizer([text], return_tensors="pt").to(device)
 
-    generated_ids = model.generate(
-        model_inputs.input_ids,
-        max_new_tokens=512
-    )
-    generated_ids = [
-        output_ids[len(input_ids):] for input_ids, output_ids in zip(model_inputs.input_ids, generated_ids)
+
+def batched(items, batch_size):
+    for start in range(0, len(items), batch_size):
+        yield items[start : start + batch_size]
+
+
+def predict_batch(rows, model, tokenizer, max_new_tokens):
+    prompts = [build_prompt(row, tokenizer) for row in rows]
+    model_inputs = tokenizer(
+        prompts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=768,
+    ).to(model.device)
+
+    with torch.inference_mode():
+        generated_ids = model.generate(
+            **model_inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+
+    prompt_length = model_inputs["input_ids"].shape[1]
+    response_ids = [
+        output_ids[prompt_length:]
+        for output_ids in generated_ids
     ]
-    
-    response = tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
-     
-    return response
-
-test_json_new_path = "test.json"
-
-with open(test_json_new_path, 'r', encoding='utf-8') as file:
-    test_data = json.load(file)
-
-tokenizer = AutoTokenizer.from_pretrained("./Qwen/Qwen2.5-0.5B-Instruct/", use_fast=False, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained("./Qwen/Qwen2.5-0.5B-Instruct/", device_map="auto", torch_dtype=torch.bfloat16)
-model = PeftModel.from_pretrained(model, model_id="./output/Qwen/checkpoint-3750/")
-
-with open("submit.csv", 'w', encoding='utf-8') as file:
-    for idx, row in tqdm(enumerate(test_data)):
-        instruction = row['instruction']
-        input_value = row['question']
-        id = row['id']
-        
-        messages = [
-            {"role": "system", "content": f"{instruction}"},
-            {"role": "user", "content": f"{input_value}"}
-        ]
-        response = predict(messages, model, tokenizer)
-        response = response.replace('\n', ' ')
-        file.write(f"{id},{response}\n")
+    responses = tokenizer.batch_decode(response_ids, skip_special_tokens=True)
+    return [extract_final_answer(response).replace("\n", " ") for response in responses]
 
 
+def main():
+    args = parse_args()
+
+    with Path(args.test_file).open("r", encoding="utf-8") as file:
+        test_data = json.load(file)
+
+    model_dir = snapshot_download(
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        cache_dir="./",
+        revision="master",
+    )
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_dir,
+        use_fast=False,
+        trust_remote_code=True,
+        padding_side="left",
+    )
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir,
+        device_map="auto",
+        torch_dtype=torch.bfloat16,
+    )
+    model = PeftModel.from_pretrained(
+        model,
+        model_id=find_latest_checkpoint(args.checkpoint_dir),
+    )
+    model.eval()
+
+    with Path(args.output_file).open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file)
+        progress = tqdm(total=len(test_data))
+        for rows in batched(test_data, args.batch_size):
+            answers = predict_batch(
+                rows,
+                model,
+                tokenizer,
+                args.max_new_tokens,
+            )
+            for row, answer in zip(rows, answers):
+                writer.writerow([row["id"], answer])
+            file.flush()
+            progress.update(len(rows))
+        progress.close()
+
+
+if __name__ == "__main__":
+    main()

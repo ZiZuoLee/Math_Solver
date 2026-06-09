@@ -22,6 +22,10 @@ pip install transformers modelscope peft swanlab
 
 ## Training
 
+This solution2 branch rebuilds the training data with answer-conditioned
+reasoning steps, fine-tunes on those step-by-step answers, and extracts the
+final numeric answer during inference.
+
 To initiate the training process, execute the following command:
 
 ```bash
