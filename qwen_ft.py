@@ -2,7 +2,7 @@ import argparse
 import json
 import torch
 from modelscope import snapshot_download
-from peft import LoraConfig, TaskType, get_peft_model
+from peft import LoraConfig, PeftModel, TaskType, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, Trainer, DataCollatorForSeq2Seq
 
 
@@ -18,6 +18,8 @@ def parse_args():
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--lora-r", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--init-adapter", default=None)
+    parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--disable-swanlab", action="store_true")
     return parser.parse_args()
 
@@ -70,7 +72,10 @@ config = LoraConfig(
     lora_dropout=0.1,  # Dropout 比例
 )
 
-model = get_peft_model(model, config)
+if args_cli.init_adapter:
+    model = PeftModel.from_pretrained(model, args_cli.init_adapter, is_trainable=True)
+else:
+    model = get_peft_model(model, config)
 
 args = TrainingArguments(
     output_dir=args_cli.output_dir,
@@ -108,7 +113,7 @@ trainer = Trainer(
     callbacks=callbacks,
 )
 
-trainer.train()
+trainer.train(resume_from_checkpoint=args_cli.resume_from_checkpoint)
 
 if not args_cli.disable_swanlab:
     import swanlab

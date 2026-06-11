@@ -6,6 +6,7 @@ import re
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
+from collections import Counter, defaultdict
 
 
 DEFAULT_INSTRUCTION = (
@@ -31,6 +32,10 @@ def normalize_answer(answer):
         return None
     text = str(answer).strip()
     return text or None
+
+
+def template_question(question):
+    return NUMBER_RE.sub("<n>", question)
 
 
 def parse_number(text):
@@ -227,6 +232,143 @@ def build_cot_answer(question, answer):
     )
 
 
+def replace_numbers(question, new_tokens):
+    iterator = iter(new_tokens)
+
+    def repl(_match):
+        return str(next(iterator))
+
+    return NUMBER_RE.sub(repl, question)
+
+
+def random_token_like(token):
+    if "/" in token:
+        denominator = random.randint(2, 12)
+        numerator = random.randint(1, denominator - 1)
+        return f"{numerator}/{denominator}"
+    if "." in token:
+        digits = len(token.rsplit(".", 1)[1].rstrip("%"))
+        scale = 10 ** min(max(digits, 1), 2)
+        value = random.randint(1, 200 * scale) / scale
+        return f"{value:.{min(max(digits, 1), 2)}f}".rstrip("0").rstrip(".")
+    return str(random.randint(2, 200))
+
+
+def collect_formula_rows(raw_data):
+    rows = []
+    for row in raw_data:
+        question = normalize_question(row.get("question", ""))
+        answer = normalize_answer(row.get("answer"))
+        if not question or answer is None:
+            continue
+        numbers, tokens = extract_numbers(question)
+        answer_value = parse_answer(answer)
+        expr = infer_expression(numbers, tokens, answer_value)
+        if expr is None or not tokens:
+            continue
+        rows.append(
+            {
+                "row": row,
+                "question": question,
+                "answer": answer,
+                "answer_value": answer_value,
+                "numbers": numbers,
+                "tokens": tokens,
+                "template": template_question(question),
+                "expr": expr,
+            }
+        )
+    return rows
+
+
+def validated_template_expressions(formula_rows, min_count, min_accuracy):
+    by_template = defaultdict(list)
+    for item in formula_rows:
+        by_template[item["template"]].append(item)
+
+    selected = {}
+    for template, items in by_template.items():
+        if len(items) < min_count:
+            continue
+
+        candidate_exprs = Counter(repr(item["expr"]) for item in items)
+        best = None
+        for expr_key, _count in candidate_exprs.most_common():
+            expr = next(item["expr"] for item in items if repr(item["expr"]) == expr_key)
+            correct = 0
+            checked = 0
+            for item in items:
+                value = eval_expr(expr, tuple(item["numbers"]))
+                if value is None:
+                    continue
+                checked += 1
+                if value == item["answer_value"]:
+                    correct += 1
+            if checked < min_count:
+                continue
+            accuracy = correct / checked
+            candidate = (accuracy, correct, checked, expr)
+            if best is None or candidate[:3] > best[:3]:
+                best = candidate
+
+        if best is not None and best[0] >= min_accuracy:
+            selected[template] = best[3]
+
+    return selected
+
+
+def build_augmented_examples(
+    raw_data,
+    augment_per_formula,
+    min_template_count,
+    min_template_accuracy,
+):
+    examples = []
+    if augment_per_formula <= 0:
+        return examples
+
+    formula_rows = collect_formula_rows(raw_data)
+    selected_exprs = validated_template_expressions(
+        formula_rows,
+        min_template_count,
+        min_template_accuracy,
+    )
+
+    for item in formula_rows:
+        expr = selected_exprs.get(item["template"])
+        if expr is None:
+            continue
+        question = item["question"]
+        tokens = item["tokens"]
+        row = item["row"]
+        for index in range(augment_per_formula):
+            for _attempt in range(40):
+                new_tokens = [random_token_like(token) for token in tokens]
+                try:
+                    new_numbers = [parse_number(token) for token in new_tokens]
+                except (ValueError, ZeroDivisionError):
+                    continue
+                new_answer_value = eval_expr(expr, tuple(new_numbers))
+                if new_answer_value is None:
+                    continue
+                if abs(new_answer_value) > 1000000 or new_answer_value.denominator > 100000:
+                    continue
+                new_answer = format_fraction(new_answer_value)
+                new_question = replace_numbers(question, new_tokens)
+                examples.append(
+                    {
+                        "id": f"{row.get('id', len(examples))}_aug_{index}",
+                        "question": new_question,
+                        "answer": build_cot_answer(new_question, new_answer),
+                        "instruction": DEFAULT_INSTRUCTION,
+                        "source": "numeric_augmented_formula_cot",
+                    }
+                )
+                break
+
+    return examples
+
+
 def build_examples(raw_data, only_formula):
     examples = []
     formula_count = 0
@@ -257,6 +399,27 @@ def build_examples(raw_data, only_formula):
     return examples, formula_count
 
 
+def filter_validated_examples(examples, raw_data, min_template_count, min_template_accuracy):
+    formula_rows = collect_formula_rows(raw_data)
+    selected_templates = set(
+        validated_template_expressions(
+            formula_rows,
+            min_template_count,
+            min_template_accuracy,
+        )
+    )
+    if not selected_templates:
+        return []
+
+    filtered = []
+    for example in examples:
+        if example.get("source") != "formula_cot":
+            continue
+        if template_question(example["question"]) in selected_templates:
+            filtered.append(example)
+    return filtered
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Build scheme-2 CoT SFT data from the original math training set."
@@ -273,6 +436,35 @@ def main():
         action="store_true",
         help="Put inferred-equation CoT examples before fallback examples.",
     )
+    parser.add_argument(
+        "--validated-only",
+        action="store_true",
+        help="Keep only examples whose numeric template has a validated formula across train variants.",
+    )
+    parser.add_argument(
+        "--augment-per-formula",
+        type=int,
+        default=0,
+        help="Create this many numeric-perturbation examples for every inferred-equation example.",
+    )
+    parser.add_argument(
+        "--min-template-count",
+        type=int,
+        default=2,
+        help="Only augment templates with at least this many formula-inferred examples.",
+    )
+    parser.add_argument(
+        "--min-template-accuracy",
+        type=float,
+        default=0.8,
+        help="Only augment templates whose selected formula solves this fraction of matching train examples.",
+    )
+    parser.add_argument(
+        "--max-examples",
+        type=int,
+        default=0,
+        help="Optionally cap the final dataset size after shuffling. 0 means no cap.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -281,15 +473,35 @@ def main():
         raw_data = json.load(file)
 
     examples, formula_count = build_examples(raw_data, args.only_formula)
+    if args.validated_only:
+        examples = filter_validated_examples(
+            examples,
+            raw_data,
+            args.min_template_count,
+            args.min_template_accuracy,
+        )
+    augmented = build_augmented_examples(
+        raw_data,
+        args.augment_per_formula,
+        args.min_template_count,
+        args.min_template_accuracy,
+    )
+    examples.extend(augmented)
     if args.formula_first:
         examples.sort(key=lambda item: item["source"] != "formula_cot")
+    else:
+        random.shuffle(examples)
+
+    if args.max_examples and len(examples) > args.max_examples:
+        examples = examples[: args.max_examples]
 
     with Path(args.output).open("w", encoding="utf-8") as file:
         json.dump(examples, file, ensure_ascii=False, indent=2)
 
     print(
         f"Wrote {len(examples)} examples to {args.output}; "
-        f"{formula_count} include inferred equations."
+        f"{formula_count} original examples include inferred equations; "
+        f"{len(augmented)} augmented examples."
     )
 
 

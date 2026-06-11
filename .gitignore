@@ -8,4 +8,9 @@ test_smoke.json
 submit_smoke*.csv
 submit_*smoke*.csv
 submit_fast_smoke.csv
+submit_validated*.csv
 train_solution2.json
+train_solution2_aug_formula.json
+train_solution2_strict_aug.json
+train_solution2_validated_aug.json
+output/Qwen_solution2_validated_aug/

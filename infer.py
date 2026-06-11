@@ -27,6 +27,7 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", default="./output/Qwen")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=96)
+    parser.add_argument("--resume", action="store_true")
     return parser.parse_args()
 
 
@@ -76,6 +77,28 @@ def batched(items, batch_size):
         yield items[start : start + batch_size]
 
 
+def completed_prefix_length(output_file):
+    path = Path(output_file)
+    if not path.exists():
+        return 0
+
+    with path.open("r", encoding="utf-8", newline="") as file:
+        rows = list(csv.reader(file))
+
+    ids = []
+    for index, row in enumerate(rows):
+        if len(row) != 2:
+            raise ValueError(f"Bad CSV row at line {index + 1}: {row}")
+        ids.append(int(row[0]))
+
+    expected = list(range(len(ids)))
+    if ids != expected:
+        raise ValueError(
+            f"Cannot resume {output_file}: ids are not a contiguous prefix."
+        )
+    return len(ids)
+
+
 def predict_batch(rows, model, tokenizer, max_new_tokens):
     prompts = [build_prompt(row, tokenizer) for row in rows]
     model_inputs = tokenizer(
@@ -108,6 +131,12 @@ def main():
 
     with Path(args.test_file).open("r", encoding="utf-8") as file:
         test_data = json.load(file)
+    start_index = completed_prefix_length(args.output_file) if args.resume else 0
+    if start_index > len(test_data):
+        raise ValueError(
+            f"{args.output_file} has {start_index} rows, but {args.test_file} has {len(test_data)} examples."
+        )
+    test_data = test_data[start_index:]
 
     model_dir = snapshot_download(
         "Qwen/Qwen2.5-0.5B-Instruct",
@@ -134,9 +163,10 @@ def main():
     )
     model.eval()
 
-    with Path(args.output_file).open("w", encoding="utf-8", newline="") as file:
+    mode = "a" if args.resume and start_index else "w"
+    with Path(args.output_file).open(mode, encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
-        progress = tqdm(total=len(test_data))
+        progress = tqdm(total=len(test_data), initial=0)
         for rows in batched(test_data, args.batch_size):
             answers = predict_batch(
                 rows,
